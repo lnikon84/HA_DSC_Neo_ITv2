@@ -140,6 +140,9 @@ class PartitionState:
     raw_status2: int = 0
     raw_status3: int = 0
     is_armed: bool = False
+    from dataclasses import field as _status_field
+    arm_state_received: bool = _status_field(default=False, kw_only=True)
+    snapshot_received: bool = _status_field(default=False, kw_only=True)
     arming_mode: int = 0
     is_ready: bool = False
     is_in_alarm: bool = False          # alarm_bit or alarm_latched
@@ -497,10 +500,10 @@ class DscNeoCoordinator:
         Never writes (ConfigurationEnter with read_write=0).
         """
         results: list[bytes | None] = []
-        self._section_capture = []
-        self._response_capture = []
-        try:
-            async with self._bypass_lock:
+        async with self._bypass_lock:
+            self._section_capture = []
+            self._response_capture = []
+            try:
                 conn = self._require_connected()
                 loop = asyncio.get_running_loop()
                 pause = CONFIG_SESSION_GAP - (time.monotonic() - self._last_config_exit)
@@ -537,11 +540,11 @@ class DscNeoCoordinator:
                             command_sequence=0, partition=1,
                         ))
                     self._last_config_exit = time.monotonic()
-            return results, list(self._section_capture), list(self._response_capture)
-        finally:
-            self._last_session_codes = list(self._response_capture or [])
-            self._section_capture = None
-            self._response_capture = None
+                return results, list(self._section_capture), list(self._response_capture)
+            finally:
+                self._last_session_codes = list(self._response_capture or [])
+                self._section_capture = None
+                self._response_capture = None
 
     async def _config_requests_session(
         self,
@@ -566,11 +569,11 @@ class DscNeoCoordinator:
         read ([001][001]) goes first: no answer to it raises
         ``RuntimeError("no_answer")`` (wrong installer code). Never writes.
         """
-        self._section_capture = []
-        self._response_capture = []
         results: list[Any] = []
-        try:
-            async with self._bypass_lock:
+        async with self._bypass_lock:
+            self._section_capture = []
+            self._response_capture = []
+            try:
                 conn = self._require_connected()
                 loop = asyncio.get_running_loop()
                 pause = CONFIG_SESSION_GAP - (time.monotonic() - self._last_config_exit)
@@ -613,13 +616,13 @@ class DscNeoCoordinator:
                             command_sequence=0, partition=1,
                         ))
                     self._last_config_exit = time.monotonic()
-            if callable(requests):
-                return results
-            return results + [None] * (len(requests) - len(results))
-        finally:
-            self._last_session_codes = list(self._response_capture or [])
-            self._section_capture = None
-            self._response_capture = None
+                if callable(requests):
+                    return results
+                return results + [None] * (len(requests) - len(results))
+            finally:
+                self._last_session_codes = list(self._response_capture or [])
+                self._section_capture = None
+                self._response_capture = None
 
     async def _control_read(self, conn: Any, control: asyncio.Future[bytes],
                             timeout: float) -> None:
@@ -819,7 +822,7 @@ class DscNeoCoordinator:
         try:
             await conn.send_message(
                 CommandRequestMessage(
-                    command_sequence=0,
+                    command_sequence=65,
                     request=ModuleZoneStatus(
                         zone_start=1, zone_count=max_zones,
                         status_size_in_bytes=1, zone_status_bytes=b"",
@@ -1207,6 +1210,32 @@ class DscNeoCoordinator:
         except asyncio.CancelledError:
             raise
 
+    async def _refresh_partition_snapshots(self, conn: ITv2Connection) -> None:
+        """Read only enabled partitions, on the connection that started this task."""
+        seq = 32
+        while self._active_conn is conn and conn.is_open:
+            await asyncio.sleep(60)
+            if not self.has_panel_config:
+                continue
+            for number in range(1, 9):
+                if self._active_conn is not conn or not conn.is_open:
+                    return
+                if self._bypass_lock.locked():
+                    break
+                if not self.partition_enabled.get(number, False):
+                    continue
+                selector = 1 << (number - 1)
+                try:
+                    await conn.send_message(CommandRequestMessage(
+                        command_sequence=seq,
+                        request=ModulePartitionStatus(partition=selector),
+                    ))
+                except Exception:
+                    _LOGGER.warning("DSC partition refresh failed for %d", number, exc_info=True)
+                    break
+                seq = 32 if seq == 63 else seq + 1
+                await asyncio.sleep(0.6)
+
     async def _initial_state_pull(self, conn: ITv2Connection) -> None:
         """Proactively request system state after handshake completes.
 
@@ -1283,7 +1312,7 @@ class DscNeoCoordinator:
             _LOGGER.debug("Requesting zone status for zones 1..%d", max_zones)
             await _send(
                 CommandRequestMessage(
-                    command_sequence=0,
+                    command_sequence=64,
                     request=ModuleZoneStatus(
                         zone_start=1, zone_count=max_zones,
                         status_size_in_bytes=1, zone_status_bytes=b"",
@@ -1298,14 +1327,21 @@ class DscNeoCoordinator:
                     and not self.partition_enabled.get(partition, True)
                 ):
                     continue   # skip disabled partitions
-                _LOGGER.debug("Requesting partition %d status", partition)
-                await _send(
+                # _send already waits 100 ms. Allow 300 ms between requests.
+                await asyncio.sleep(0.20)
+                if self._active_conn is not conn or not conn.is_open:
+                    return
+                # TL280 5.61: status selectors are one-hot, unlike arm events.
+                selector = 1 << (partition - 1)
+                _LOGGER.debug("DSC sync request p=%d selector=%d", partition, selector)
+                if not await _send(
                     CommandRequestMessage(
-                        command_sequence=0,
-                        request=ModulePartitionStatus(partition=partition),
+                        command_sequence=partition + 1,
+                        request=ModulePartitionStatus(partition=selector),
                     ),
                     f"partition {partition} status",
-                )
+                ):
+                    _LOGGER.warning("DSC sync send failed p=%d", partition)
 
             # System-wide trouble polling intentionally omitted. Empirical
             # evidence (TL280 fw 5.61 logs, 2026-05-21) shows the panel
@@ -1467,7 +1503,7 @@ class DscNeoCoordinator:
                 await asyncio.sleep(0.05)
 
         # --- Partition-zone assignment bitmap: [200 + partition][byteIdx]
-        #     Each byte covers 8 zones (MSB-first). For HS2032 with 32 zones
+        #     Each byte covers 8 zones (LSB-first). For HS2032 with 32 zones
         #     we need 4 byte reads per partition (sections [201][001..004],
         #     [202][001..004], ..., [208][001..004]).
         bytes_per_partition = (max_zones + 7) // 8
@@ -1809,6 +1845,10 @@ class DscNeoCoordinator:
                 self._heartbeat_loop(conn),
                 name=f"dsc-heartbeat-{conn.peer_addr[0]}",
             )
+            self._spawn(
+                self._refresh_partition_snapshots(conn),
+                name="dsc-partition-refresh",
+            )
             # ...then proactively ask the panel for its current state so
             # entities populate immediately rather than waiting for the
             # ~60s natural broadcast cycle.
@@ -2089,7 +2129,7 @@ class DscNeoCoordinator:
         Section [001][N]         -> zone N's type byte (0 = NullZone = disabled)
         Section [200][1]         -> enabled-partition bitmap (LSB = partition 1)
         Section [200+P][byteIdx] -> partition P's zone-assignment bitmap chunk
-                                    (8 zones per byte, MSB-first; byteIdx is
+                                    (8 zones per byte, LSB-first; byteIdx is
                                     1-based).
         """
         if self._section_capture is not None:
@@ -2152,7 +2192,7 @@ class DscNeoCoordinator:
             )
         elif 201 <= primary <= 208 and index > 0:
             partition_no = primary - 200
-            # byteIdx is 1-based in the section address; bit 0x80 maps to
+            # byteIdx is 1-based in the section address; bit 0x01 maps to
             # the first zone in that group of 8.
             existing = set(self.zone_partition_assignment.get(partition_no, []))
             base_zone = (index - 1) * 8 + 1
@@ -2160,7 +2200,7 @@ class DscNeoCoordinator:
                 zone_no = base_zone + bit
                 if zone_no > self.max_zones and self.max_zones:
                     break
-                if value & (0x80 >> bit):
+                if value & (1 << bit):
                     existing.add(zone_no)
             self.zone_partition_assignment[partition_no] = sorted(existing)
             _LOGGER.debug(
@@ -2176,6 +2216,8 @@ class DscNeoCoordinator:
         if msg.arm_mode == int(ArmingMode.Disarm):
             self._end_provisional_exit(msg.partition)
             part.is_armed = False
+            part.arm_state_received = True
+            _LOGGER.debug("DSC sync disarm event p=%d", msg.partition)
             part.arming_mode = int(ArmingMode.Disarm)
             part.is_exit_delay = False
             part.exit_delay_seconds = 0
@@ -2200,6 +2242,8 @@ class DscNeoCoordinator:
             if not part.is_armed and not part.is_exit_delay:
                 self._start_provisional_exit(part)
             part.is_armed = True
+            part.arm_state_received = True
+            _LOGGER.debug("DSC sync arm event p=%d mode=%d", msg.partition, msg.arm_mode)
             part.arming_mode = msg.arm_mode
             self._fire_event(EVENT_ARM, {
                 "partition": msg.partition,
@@ -2244,10 +2288,22 @@ class DscNeoCoordinator:
 
     @callback
     def _update_partition_status(self, msg: ModulePartitionStatus) -> None:
-        part = self._touch_partition(msg.partition)
+        # Decode only ModulePartitionStatus. Notifications use ordinary numbers.
+        selector = msg.partition
+        if not (1 <= selector <= 128) or selector & (selector - 1):
+            _LOGGER.warning("DSC sync ignored ambiguous status selector=%d", selector)
+            return
+        partition_no = selector.bit_length()
+        if self.has_panel_config and self.partition_enabled.get(partition_no) is False:
+            return
+        if not msg.partition_status:
+            _LOGGER.warning("DSC sync empty status p=%d", partition_no)
+            return
+        part = self._touch_partition(partition_no)
         s1 = msg.partition_status[0] if msg.partition_status else 0
         s2 = msg.partition_status[1] if len(msg.partition_status) > 1 else 0
         s3 = msg.partition_status[2] if len(msg.partition_status) > 2 else 0
+        _LOGGER.debug("DSC sync status p=%d selector=%d s1=%#04x", partition_no, selector, s1)
         old_fire_pre_alert = part.is_fire_pre_alert
         old_armed = part.is_armed
         old_bypassed = part.is_bypassed
@@ -2262,6 +2318,7 @@ class DscNeoCoordinator:
         # Per NeoHub: 0x01 Armed, 0x03 StayArmed, 0x05 ArmedAway,
         # 0x09 NightArmed, 0x11 ArmedWithNoEntryDelay, 0x10 WalkTest
         armed_values = {0x01, 0x03, 0x05, 0x09, 0x11}
+        part.arm_state_received = True
         part.is_armed = mode_value in armed_values
         # Mode-value -> ArmingMode mapping (best-effort)
         mode_map = {
@@ -2310,10 +2367,16 @@ class DscNeoCoordinator:
         self._recompute_alarm(part)
         if part.is_fire_pre_alert != old_fire_pre_alert:
             self._fire_event(EVENT_FIRE_PRE_ALERT, {
-                "partition": msg.partition,
+                "partition": part.number,
                 "active": part.is_fire_pre_alert,
             })
         self._send_partition_signal(part.number)
+        if not part.snapshot_received:
+            part.snapshot_received = True
+            # Sensor platforms discover partitions on the shared update signal.
+            async_dispatcher_send(
+                self.hass, f"{SIGNAL_CONNECTION_UPDATE}_{self.entry_id}",
+            )
 
     @callback
     def _apply_alarm_memory(self, part: PartitionState, value: bool) -> None:
